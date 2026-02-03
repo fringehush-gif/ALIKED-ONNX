@@ -5,11 +5,24 @@ from typing import Optional, Callable
 from torch.nn.modules.utils import _pair
 import torchvision
 
+# Try to import compiled custom ops, with robust fallback to pure Python
+with_compiled_get_patches = False
 try:
     from custom_ops import get_patches
-    with_compiled_get_patches = True
-except:
+    # Verify the ops actually work by checking if the function is callable
+    if hasattr(get_patches, 'apply'):
+        # Try a minimal test to verify it works (will fail if CUDA ops not compiled)
+        try:
+            test_tensor = torch.randn(3, 10, 10)
+            test_points = torch.tensor([[5, 5]])
+            _ = get_patches.apply(test_tensor, test_points, 3)
+            with_compiled_get_patches = True
+        except Exception:
+            with_compiled_get_patches = False
+except Exception:
     with_compiled_get_patches = False
+
+if not with_compiled_get_patches:
     # https://github.com/cvg/LightGlue/blob/edb2b838efb2ecfe3f88097c5fad9887d95aedad/lightglue/aliked.py#L48-L65
     def get_patches_lg(
         tensor: torch.Tensor, required_corners: torch.Tensor, ps: int
