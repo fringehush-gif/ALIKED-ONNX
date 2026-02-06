@@ -179,14 +179,111 @@ aliked::ALIKEDResult result = model.run(image);
 |------|-------------|
 | `export_sparse_onnx.py` | Export full pipeline (encoder + DKD + SDDH) |
 | `export_onnx.py` | Export encoder only (dense mode) |
+| `export_matcher_onnx.py` | Export brute-force matcher to ONNX |
+| `brute_force_matcher.py` | PyTorch brute-force matcher module |
 | `deform_conv2.py` | ONNX symbolic for deformable convolution |
 | `convert_sddh_weights.py` | Convert SDDH weights for dense mode |
 | `generate_sparse_reference.py` | Generate reference data for C++ validation |
 | `generate_reference.py` | Generate dense reference data |
+| `generate_matcher_reference.py` | Generate matcher reference data for C++ validation |
 | `validate_all_implementations.py` | Comprehensive validation (Original vs ONNX vs C++) |
 | `validate_export.py` | Validate dense export |
+| `validate_matcher.py` | Validate matcher ONNX export |
 | `validate_dense_sddh.py` | Validate dense SDDH implementation |
 | `visualize_keypoints.py` | Visualize keypoint detections |
+
+## Brute-Force Matcher
+
+The brute-force matcher provides feature matching with configurable filtering options. It can be exported to ONNX for deployment alongside the feature extractor.
+
+### Features
+
+- **Cosine similarity threshold** (`min_cossim`): Filter matches below a similarity threshold
+- **Lowe's ratio test** (`max_ratio`): Filter ambiguous matches using L2 distance ratio
+- **Cross-check** (`cross_check`): Require mutual nearest neighbor matching
+
+### Export Matcher
+
+```bash
+python export/export_matcher_onnx.py --output models/brute_force_matcher.onnx --verify
+```
+
+Options:
+| Option | Default | Description |
+|--------|---------|-------------|
+| `--output` | `models/brute_force_matcher.onnx` | Output path |
+| `--opset` | 17 | ONNX opset version |
+
+### ONNX Model Interface
+
+**Inputs:**
+| Name | Type | Shape | Description |
+|------|------|-------|-------------|
+| `descs1` | float32 | [N1, D] | First descriptor set (L2-normalized) |
+| `descs2` | float32 | [N2, D] | Second descriptor set (L2-normalized) |
+| `min_cossim` | float32 | scalar | Minimum cosine similarity (0 = disabled) |
+| `max_ratio` | float32 | scalar | Maximum L2 ratio (0 = disabled) |
+| `cross_check` | int64 | scalar | Enable cross-check (0 or 1) |
+
+**Outputs:**
+| Name | Type | Shape | Description |
+|------|------|-------|-------------|
+| `idx0` | int64 | [M] | Indices into descs1 (M = number of matches) |
+| `idx1` | int64 | [M] | Indices into descs2 |
+| `scores` | float32 | [M] | Cosine similarity scores |
+
+Note: Output size M is dynamic and varies based on the number of valid matches found.
+
+### Python Usage
+
+```python
+from export.brute_force_matcher import BruteForceMatcher, match_features
+
+# Using convenience function
+idx0, idx1, scores = match_features(
+    descs1, descs2,
+    min_cossim=0.5,
+    max_ratio=0.8,
+    cross_check=True
+)
+
+# Using module directly
+matcher = BruteForceMatcher()
+idx0, idx1, scores = matcher(
+    descs1, descs2,
+    torch.tensor(0.5),  # min_cossim
+    torch.tensor(0.8),  # max_ratio
+    torch.tensor(1)     # cross_check
+)
+```
+
+### C++ Usage
+
+```cpp
+#include "matcher.hpp"
+
+// Using ONNX matcher
+aliked::BruteForceMatcher matcher("brute_force_matcher.onnx");
+auto matches = matcher.match(descs1, descs2, 0.5f, 0.8f, true);
+
+// Using pure C++ matcher (no ONNX dependency)
+auto matches = aliked::matchBruteForce(descs1, descs2, 0.5f, 0.8f, true);
+```
+
+### Validation
+
+```bash
+# Validate ONNX matcher against PyTorch
+python export/validate_matcher.py --onnx models/brute_force_matcher.onnx
+
+# Generate C++ reference data
+python export/generate_matcher_reference.py --output cpp_test/data/matcher_refs/
+```
+
+### Limitations
+
+- ONNX model requires at least 2 descriptors in `descs2` due to TopK operation
+- For single-descriptor edge cases, use the pure C++ implementation
 
 ## Troubleshooting
 

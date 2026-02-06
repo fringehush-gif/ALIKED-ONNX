@@ -64,6 +64,7 @@ add_library(aliked_inference STATIC
     src/padder.cpp
     src/post_processing.cpp
     src/aliked_inference.cpp
+    src/matcher.cpp
 )
 
 target_include_directories(aliked_inference PUBLIC

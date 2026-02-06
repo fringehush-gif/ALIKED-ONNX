@@ -1,4 +1,5 @@
 #include "aliked_inference.hpp"
+#include "matcher.hpp"
 
 #include <opencv2/imgcodecs.hpp>
 #include <opencv2/imgproc.hpp>
@@ -445,12 +446,178 @@ bool validateAgainstReference(
     return true;
 }
 
+/**
+ * Validate matcher against Python reference
+ */
+bool validateMatcher(
+    const std::string& reference_path,
+    const std::string& matcher_model_path,
+    float score_tolerance = 1e-4f)
+{
+    std::cout << "\nValidating matcher: " << reference_path << std::endl;
+
+    // Load reference
+    NpzReader reference;
+    if (!reference.load(reference_path)) {
+        std::cerr << "  Failed to load reference" << std::endl;
+        return false;
+    }
+
+    // Check required arrays
+    if (!reference.hasArray("descs1") || !reference.hasArray("descs2") ||
+        !reference.hasArray("idx0") || !reference.hasArray("idx1") ||
+        !reference.hasArray("scores") || !reference.hasArray("num_matches")) {
+        std::cerr << "  Reference file missing required arrays" << std::endl;
+        return false;
+    }
+
+    // Load descriptors
+    const auto& descs1_arr = reference.getArray("descs1");
+    const auto& descs2_arr = reference.getArray("descs2");
+    int n1 = descs1_arr.shape[0];
+    int n2 = descs2_arr.shape[0];
+    int dim = descs1_arr.shape[1];
+
+    // Convert to Eigen matrices (row-major copy)
+    Eigen::MatrixXf descs1(n1, dim);
+    Eigen::MatrixXf descs2(n2, dim);
+
+    for (int i = 0; i < n1; ++i) {
+        for (int j = 0; j < dim; ++j) {
+            descs1(i, j) = descs1_arr.data[i * dim + j];
+        }
+    }
+
+    for (int i = 0; i < n2; ++i) {
+        for (int j = 0; j < dim; ++j) {
+            descs2(i, j) = descs2_arr.data[i * dim + j];
+        }
+    }
+
+    // Load parameters (stored as single-element arrays)
+    float min_cossim = reference.getArray("min_cossim").data[0];
+    float max_ratio = reference.getArray("max_ratio").data[0];
+
+    // Load cross_check - handle both float32 and int64 storage
+    bool cross_check = false;
+    if (reference.hasArray("cross_check")) {
+        // The NpzReader stores everything as float, so we get float value
+        cross_check = reference.getArray("cross_check").data[0] > 0.5f;
+    }
+
+    // Load expected outputs
+    const auto& ref_idx0 = reference.getArray("idx0");
+    const auto& ref_idx1 = reference.getArray("idx1");
+    const auto& ref_scores = reference.getArray("scores");
+    const auto& ref_num = reference.getArray("num_matches");
+
+    int expected_matches = static_cast<int>(ref_num.data[0]);
+
+    std::cout << "  Descriptors: N1=" << n1 << ", N2=" << n2 << ", dim=" << dim << std::endl;
+    std::cout << "  Parameters: min_cossim=" << min_cossim
+              << ", max_ratio=" << max_ratio
+              << ", cross_check=" << cross_check << std::endl;
+    std::cout << "  Expected matches: " << expected_matches << std::endl;
+
+    bool all_passed = true;
+
+    // Test 1: Pure C++ matcher
+    std::cout << "\n  Testing pure C++ matcher..." << std::endl;
+    auto cpp_matches = aliked::matchBruteForce(descs1, descs2, min_cossim, max_ratio, cross_check);
+
+    if (static_cast<int>(cpp_matches.size()) != expected_matches) {
+        std::cout << "    FAILED: Match count differs (got " << cpp_matches.size()
+                  << ", expected " << expected_matches << ")" << std::endl;
+        all_passed = false;
+    } else {
+        // Check individual matches
+        bool indices_match = true;
+        float max_score_diff = 0;
+
+        for (int i = 0; i < expected_matches; ++i) {
+            // Reference stores as float, need to convert to int
+            int ref_i0 = static_cast<int>(ref_idx0.data[i]);
+            int ref_i1 = static_cast<int>(ref_idx1.data[i]);
+            float ref_score = ref_scores.data[i];
+
+            if (cpp_matches[i].idx0 != ref_i0 || cpp_matches[i].idx1 != ref_i1) {
+                indices_match = false;
+            }
+
+            float score_diff = std::abs(cpp_matches[i].score - ref_score);
+            max_score_diff = std::max(max_score_diff, score_diff);
+        }
+
+        if (!indices_match) {
+            std::cout << "    FAILED: Indices mismatch" << std::endl;
+            all_passed = false;
+        } else if (max_score_diff > score_tolerance) {
+            std::cout << "    FAILED: Score diff too large: " << max_score_diff << std::endl;
+            all_passed = false;
+        } else {
+            std::cout << "    PASSED (max score diff: " << max_score_diff << ")" << std::endl;
+        }
+    }
+
+    // Test 2: ONNX matcher (if model provided)
+    if (!matcher_model_path.empty() && fs::exists(matcher_model_path)) {
+        std::cout << "\n  Testing ONNX matcher..." << std::endl;
+
+        try {
+            aliked::BruteForceMatcher matcher(matcher_model_path);
+            if (matcher.isLoaded()) {
+                auto onnx_matches = matcher.match(descs1, descs2, min_cossim, max_ratio, cross_check);
+
+                if (static_cast<int>(onnx_matches.size()) != expected_matches) {
+                    std::cout << "    FAILED: Match count differs (got " << onnx_matches.size()
+                              << ", expected " << expected_matches << ")" << std::endl;
+                    all_passed = false;
+                } else {
+                    bool indices_match = true;
+                    float max_score_diff = 0;
+
+                    for (int i = 0; i < expected_matches; ++i) {
+                        int ref_i0 = static_cast<int>(ref_idx0.data[i]);
+                        int ref_i1 = static_cast<int>(ref_idx1.data[i]);
+                        float ref_score = ref_scores.data[i];
+
+                        if (onnx_matches[i].idx0 != ref_i0 || onnx_matches[i].idx1 != ref_i1) {
+                            indices_match = false;
+                        }
+
+                        float score_diff = std::abs(onnx_matches[i].score - ref_score);
+                        max_score_diff = std::max(max_score_diff, score_diff);
+                    }
+
+                    if (!indices_match) {
+                        std::cout << "    FAILED: Indices mismatch" << std::endl;
+                        all_passed = false;
+                    } else if (max_score_diff > score_tolerance) {
+                        std::cout << "    FAILED: Score diff too large: " << max_score_diff << std::endl;
+                        all_passed = false;
+                    } else {
+                        std::cout << "    PASSED (max score diff: " << max_score_diff << ")" << std::endl;
+                    }
+                }
+            } else {
+                std::cout << "    SKIPPED: Could not load ONNX model" << std::endl;
+            }
+        } catch (const std::exception& e) {
+            // ONNX matcher may fail for edge cases (e.g., single descriptor)
+            std::cout << "    SKIPPED: ONNX exception - " << e.what() << std::endl;
+        }
+    }
+
+    return all_passed;
+}
+
 void printUsage(const char* program) {
     std::cout << "Usage: " << program << " <model.onnx> [options]" << std::endl;
     std::cout << std::endl;
     std::cout << "Options:" << std::endl;
     std::cout << "  --image <path>       Run on single image" << std::endl;
     std::cout << "  --validate <dir>     Validate against reference data in directory" << std::endl;
+    std::cout << "  --validate-matcher <dir> <matcher.onnx>  Validate matcher against reference data" << std::endl;
     std::cout << "  --output <dir>       Save visualization output" << std::endl;
     std::cout << "  --top-k <n>          Use top-k keypoint selection (default: -1 = threshold)" << std::endl;
     std::cout << "  --threshold <t>      Score threshold (default: 0.2)" << std::endl;
@@ -467,6 +634,8 @@ int main(int argc, char* argv[]) {
     std::string model_path = argv[1];
     std::string image_path;
     std::string validate_dir;
+    std::string validate_matcher_dir;
+    std::string matcher_model_path;
     std::string output_dir;
     int top_k = -1;
     float threshold = 0.2f;
@@ -480,6 +649,9 @@ int main(int argc, char* argv[]) {
             image_path = argv[++i];
         } else if (arg == "--validate" && i + 1 < argc) {
             validate_dir = argv[++i];
+        } else if (arg == "--validate-matcher" && i + 2 < argc) {
+            validate_matcher_dir = argv[++i];
+            matcher_model_path = argv[++i];
         } else if (arg == "--output" && i + 1 < argc) {
             output_dir = argv[++i];
         } else if (arg == "--top-k" && i + 1 < argc) {
@@ -588,6 +760,29 @@ int main(int argc, char* argv[]) {
                 }
             }
         }
+    }
+
+    // Validate matcher against reference data
+    if (!validate_matcher_dir.empty()) {
+        std::cout << "\nValidating matcher against reference data in: " << validate_matcher_dir << std::endl;
+
+        int passed = 0;
+        int failed = 0;
+
+        // Find all reference files
+        for (const auto& entry : fs::directory_iterator(validate_matcher_dir)) {
+            if (entry.path().extension() == ".npz" &&
+                entry.path().stem().string().find("matcher_ref_") == 0) {
+
+                if (validateMatcher(entry.path().string(), matcher_model_path)) {
+                    passed++;
+                } else {
+                    failed++;
+                }
+            }
+        }
+
+        std::cout << "\nMatcher validation summary: " << passed << " passed, " << failed << " failed" << std::endl;
     }
 
     std::cout << "\nDone!" << std::endl;

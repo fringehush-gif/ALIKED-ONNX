@@ -77,6 +77,7 @@ cmake -DUSE_CUDA=ON ..
 | `--image <path>` | - | Input image path |
 | `--output <dir>` | - | Save visualization to directory |
 | `--validate <dir>` | - | Validate against reference .npz files |
+| `--validate-matcher <dir> <onnx>` | - | Validate matcher against reference data |
 | `--n-limit <n>` | 5000 | Maximum keypoints to return |
 | `--threshold <t>` | 0.2 | Minimum score threshold for keypoint detection |
 | `--top-k <n>` | -1 | Top-k mode (dense models only) |
@@ -186,16 +187,97 @@ cpp_test/
 ├── include/
 │   ├── aliked_inference.hpp    # Main inference class
 │   ├── post_processing.hpp     # NMS, soft-argmax (dense mode)
-│   └── padder.hpp              # Image padding
+│   ├── padder.hpp              # Image padding
+│   └── matcher.hpp             # Brute-force feature matcher
 ├── src/
 │   ├── aliked_inference.cpp
 │   ├── post_processing.cpp
 │   ├── padder.cpp
+│   ├── matcher.cpp
 │   └── main.cpp
 └── data/
     ├── test_images/            # Test images
-    └── references/             # Reference .npz files
+    ├── references/             # Reference .npz files
+    └── matcher_refs/           # Matcher reference .npz files
 ```
+
+## Brute-Force Matcher
+
+The C++ matcher provides feature matching with the same interface as the ONNX model.
+
+### Features
+
+- **Cosine similarity threshold** (`min_cossim`): Filter matches below a similarity threshold
+- **Lowe's ratio test** (`max_ratio`): Filter ambiguous matches using L2 distance ratio
+- **Cross-check** (`cross_check`): Require mutual nearest neighbor matching
+
+### ONNX Matcher
+
+```cpp
+#include "matcher.hpp"
+
+// Load ONNX matcher model
+aliked::BruteForceMatcher matcher("brute_force_matcher.onnx");
+
+// Match descriptors
+Eigen::MatrixXf descs1 = /* ... */;  // [N1 x D] L2-normalized
+Eigen::MatrixXf descs2 = /* ... */;  // [N2 x D] L2-normalized
+
+auto matches = matcher.match(
+    descs1, descs2,
+    0.5f,   // min_cossim
+    0.8f,   // max_ratio (0 = disabled)
+    true    // cross_check
+);
+
+for (const auto& m : matches) {
+    std::cout << "Match: " << m.idx0 << " -> " << m.idx1
+              << " (score=" << m.score << ")\n";
+}
+```
+
+### Pure C++ Matcher
+
+A pure C++ implementation is available for environments without ONNX Runtime:
+
+```cpp
+#include "matcher.hpp"
+
+// No ONNX model required
+auto matches = aliked::matchBruteForce(
+    descs1, descs2,
+    0.5f,   // min_cossim
+    0.8f,   // max_ratio
+    true    // cross_check
+);
+```
+
+### Match Structure
+
+```cpp
+struct Match {
+    int idx0;       // Index in first descriptor set
+    int idx1;       // Index in second descriptor set
+    float score;    // Cosine similarity score
+};
+```
+
+### Validation
+
+```bash
+# Generate reference data (from ALIKED root)
+python export/generate_matcher_reference.py --output cpp_test/data/matcher_refs/
+
+# Run validation
+./aliked_test ../../models/aliked-n32.onnx \
+    --validate-matcher ../data/matcher_refs/ \
+    ../../models/brute_force_matcher.onnx
+```
+
+### Limitations
+
+- ONNX matcher requires at least 2 descriptors in `descs2` due to TopK operation
+- For single-descriptor edge cases, use `matchBruteForce()` (pure C++ implementation)
 
 ## Performance Tips
 
