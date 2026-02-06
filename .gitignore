@@ -1,4 +1,8 @@
+.cache
 .vscode
 build
 *.so
 __pycache__
+models
+export
+cpp_test/data
