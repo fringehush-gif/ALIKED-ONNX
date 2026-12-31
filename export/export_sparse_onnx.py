@@ -132,8 +132,8 @@ class ALIKEDSparseONNX(nn.Module):
         # Score map
         score_map = torch.sigmoid(self.score_head(x1234))
 
-        # Normalize features
-        feature_map = F.normalize(x1234, p=2, dim=1)
+        # Broadcast the channel norm without materializing a dense divisor.
+        feature_map = x1234 / x1234.norm(p=2, dim=1, keepdim=True).clamp_min(1e-12)
 
         return feature_map, score_map
 
