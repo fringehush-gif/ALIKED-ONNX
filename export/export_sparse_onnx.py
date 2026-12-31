@@ -103,9 +103,6 @@ class ALIKEDSparseONNX(nn.Module):
         hw_grid = torch.stack(torch.meshgrid([x, x], indexing='ij')).view(2, -1).t()[:, [1, 0]]
         self.register_buffer('hw_grid', hw_grid)
 
-        # Unfold for patch extraction
-        self.unfold = nn.Unfold(kernel_size=self.kernel_size, padding=nms_radius)
-
     def encode(self, image: torch.Tensor):
         """Run encoder to get feature map and score map."""
         # Feature encoder
@@ -199,13 +196,14 @@ class ALIKEDSparseONNX(nn.Module):
 
         if self.sub_pixel:
             # Soft-argmax refinement
-            patches = self.unfold(score_map)  # [B, kernel^2, H*W]
-            patches = patches.permute(0, 2, 1)  # [B, H*W, kernel^2]
-
-            # Gather patches at keypoint locations
-            # topk_indices: [B, K]
-            indices_expanded = topk_indices.unsqueeze(-1).expand(-1, -1, self.kernel_size ** 2)
-            patch_scores = torch.gather(patches, 1, indices_expanded)  # [B, K, kernel^2]
+            # Same zero-padded windows as Unfold, including zero-score border slots.
+            r = self.nms_radius
+            padded = F.pad(score_map, (r, r, r, r)).flatten(1)
+            stride = w + 2 * r
+            delta = self.hw_grid.long() + r  # row-major (x, y) from top left
+            start = keypoints_y * stride + keypoints_x
+            ids = start.unsqueeze(-1) + (delta[:, 1] * stride + delta[:, 0])
+            patch_scores = padded.gather(1, ids.flatten(1)).reshape(b, -1, self.kernel_size ** 2)
 
             # Soft-argmax
             max_v = patch_scores.max(dim=-1, keepdim=True).values.detach()
